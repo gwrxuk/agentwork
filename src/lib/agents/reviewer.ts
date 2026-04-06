@@ -4,7 +4,7 @@ import type { TaskState, ReviewResult, LogFn } from "@/lib/types";
 const SYSTEM = `You are the Reviewer Agent in a multi-agent coding system.
 Your job is to review code changes and decide whether they correctly accomplish the task.
 
-Given the original task description, the list of code changes, and the test analysis,
+Given the original task description, the list of code changes, and the test results,
 output JSON:
 {
   "approved": true/false,
@@ -30,10 +30,10 @@ export async function runReviewer(
   });
 
   const testSection = state.testResult
-    ? `Tests: ${state.testResult.passed ? "PASSED" : "FAILED"}\n${state.testResult.analysis.slice(0, 1000)}`
-    : "No test analysis available";
+    ? `Tests: ${state.testResult.passed ? "PASSED" : "FAILED"}\n${state.testResult.output.slice(0, 1000)}`
+    : "No tests run";
 
-  const userPrompt = `## Task description\n${state.request.taskDescription}\n\n## Code changes\n${changeSummary.join("\n\n---\n\n")}\n\n## Test analysis\n${testSection}`;
+  const userPrompt = `## Task description\n${state.request.taskDescription}\n\n## Code changes\n${changeSummary.join("\n\n---\n\n")}\n\n## Test results\n${testSection}`;
 
   const result = await chatJson<ReviewResult>(SYSTEM, userPrompt);
 
@@ -44,6 +44,8 @@ export async function runReviewer(
   };
 
   const verdict = state.reviewResult.approved ? "APPROVED" : "REJECTED";
-  log(`[reviewer] ${verdict} — ${state.reviewResult.feedback.slice(0, 200)}`);
+  log(
+    `[reviewer] ${verdict} — ${state.reviewResult.feedback.slice(0, 200)}`,
+  );
   return state;
 }

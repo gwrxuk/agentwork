@@ -1,11 +1,11 @@
 import {
-  parseRepoUrl,
+  cloneRepo,
   getDefaultBranch,
-  createBranch,
-  commitFiles,
-  deleteFiles,
-  createPullRequest,
-} from "@/lib/github";
+  checkoutBranch,
+  commitAll,
+  pushBranch,
+} from "@/lib/git-local";
+import { parseRepoUrl, createPullRequest } from "@/lib/github";
 import { runPlanner } from "@/lib/agents/planner";
 import { runCoder } from "@/lib/agents/coder";
 import { runTester } from "@/lib/agents/tester";
@@ -20,15 +20,13 @@ export async function runTask(
 ): Promise<TaskState> {
   const { owner, repo } = parseRepoUrl(request.repoUrl);
 
-  log("Fetching repository info...");
-  const defaultBranch = await getDefaultBranch(owner, repo);
-
   const state: TaskState = {
     request,
     status: "pending",
     owner,
     repo,
-    defaultBranch,
+    defaultBranch: "main",
+    repoLocalPath: "",
     branchName: "agentwork/auto",
     plan: null,
     codeChanges: [],
@@ -38,6 +36,19 @@ export async function runTask(
     prUrl: null,
   };
 
+  // 1. Clone the repo locally
+  log("Cloning repository...");
+  try {
+    state.repoLocalPath = await cloneRepo(request.repoUrl);
+    state.defaultBranch = await getDefaultBranch(state.repoLocalPath);
+    log(`Cloned to ${state.repoLocalPath} (default branch: ${state.defaultBranch})`);
+  } catch (err) {
+    state.status = "failed";
+    log(`Failed to clone: ${err instanceof Error ? err.message : err}`);
+    return state;
+  }
+
+  // 2. Agent feedback loop
   for (let i = 1; i <= MAX_RETRIES; i++) {
     state.iteration = i;
     log(`=== Iteration ${i}/${MAX_RETRIES} ===`);
@@ -51,6 +62,9 @@ export async function runTask(
       return state;
     }
 
+    // Checkout branch
+    await checkoutBranch(state.repoLocalPath, state.branchName);
+
     // Code
     try {
       await runCoder(state, log);
@@ -60,7 +74,13 @@ export async function runTask(
       return state;
     }
 
-    // Test (static analysis)
+    // Commit
+    await commitAll(
+      state.repoLocalPath,
+      `agentwork: iteration ${i} — ${request.taskDescription.slice(0, 60)}`,
+    );
+
+    // Test (actually run tests)
     try {
       await runTester(state, log);
     } catch (err) {
@@ -68,7 +88,7 @@ export async function runTask(
     }
 
     if (state.testResult && !state.testResult.passed) {
-      log("Test analysis found issues — looping back to planner");
+      log("Tests failed — looping back to planner");
       continue;
     }
 
@@ -82,7 +102,7 @@ export async function runTask(
     }
 
     if (state.reviewResult?.approved) {
-      log("Review APPROVED — creating branch and PR");
+      log("Review APPROVED — pushing and creating PR");
       break;
     } else {
       log("Review REJECTED — looping back to planner");
@@ -96,50 +116,19 @@ export async function runTask(
     return state;
   }
 
-  // Push changes and create PR
+  // 3. Push and create PR
   try {
-    log(`Creating branch: ${state.branchName}`);
-    await createBranch(owner, repo, state.branchName, defaultBranch);
-
-    const filesToCommit = state.codeChanges
-      .filter((c) => c.newContent)
-      .map((c) => ({ path: c.filePath, content: c.newContent }));
-
-    const filesToDelete = state.codeChanges
-      .filter((c) => !c.newContent)
-      .map((c) => c.filePath);
-
-    if (filesToCommit.length > 0) {
-      log(`Committing ${filesToCommit.length} file(s)...`);
-      await commitFiles(
-        owner,
-        repo,
-        state.branchName,
-        filesToCommit,
-        `agentwork: ${request.taskDescription.slice(0, 72)}`,
-      );
-    }
-
-    if (filesToDelete.length > 0) {
-      log(`Deleting ${filesToDelete.length} file(s)...`);
-      await deleteFiles(
-        owner,
-        repo,
-        state.branchName,
-        filesToDelete,
-        `agentwork: delete files`,
-      );
-    }
+    log(`Pushing branch: ${state.branchName}`);
+    await pushBranch(state.repoLocalPath, state.branchName);
 
     log("Creating pull request...");
-    const prBody = buildPrBody(state);
     const prUrl = await createPullRequest(
       owner,
       repo,
       state.branchName,
-      defaultBranch,
+      state.defaultBranch,
       `[AgentWork] ${request.taskDescription.slice(0, 80)}`,
-      prBody,
+      buildPrBody(state),
     );
 
     state.prUrl = prUrl;
@@ -166,12 +155,17 @@ function buildPrBody(state: TaskState): string {
     lines.push(`- \`${c.filePath}\`: ${c.explanation}`);
   }
   if (state.testResult) {
-    lines.push("", `### Test analysis: ${state.testResult.passed ? "Passed" : "Issues found"}`);
-    lines.push(state.testResult.analysis.slice(0, 500));
+    lines.push(
+      "",
+      `### Tests: ${state.testResult.passed ? "Passed" : "Failed"}`,
+    );
   }
   if (state.reviewResult) {
-    lines.push("", `### Review: ${state.reviewResult.approved ? "Approved" : "Rejected"}`);
-    lines.push(state.reviewResult.feedback);
+    lines.push(
+      "",
+      `### Review: ${state.reviewResult.approved ? "Approved" : "Rejected"}`,
+      state.reviewResult.feedback,
+    );
   }
   lines.push("", "---", "*Generated by AgentWork multi-agent system*");
   return lines.join("\n");

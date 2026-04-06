@@ -34,8 +34,8 @@ export interface CodeChange {
 
 export interface TestResult {
   passed: boolean;
-  analysis: string;
-  issues: string[];
+  output: string;
+  failures: string[];
 }
 
 export interface ReviewResult {
@@ -50,6 +50,7 @@ export interface TaskState {
   owner: string;
   repo: string;
   defaultBranch: string;
+  repoLocalPath: string;
   branchName: string;
   plan: Plan | null;
   codeChanges: CodeChange[];

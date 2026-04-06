@@ -1,5 +1,6 @@
+import fs from "fs/promises";
+import path from "path";
 import { chat } from "@/lib/llm";
-import { getFileContent } from "@/lib/github";
 import type { CodeChange, TaskState, LogFn } from "@/lib/types";
 
 const SYSTEM = `You are the Coder Agent in a multi-agent coding system.
@@ -19,6 +20,14 @@ function stripFences(text: string): string {
   return lines.join("\n") + "\n";
 }
 
+async function readFile(filePath: string): Promise<string | null> {
+  try {
+    return await fs.readFile(filePath, "utf-8");
+  } catch {
+    return null;
+  }
+}
+
 export async function runCoder(
   state: TaskState,
   log: LogFn,
@@ -34,9 +43,15 @@ export async function runCoder(
 
   for (let i = 0; i < plan.subtasks.length; i++) {
     const subtask = plan.subtasks[i];
+    const absPath = path.join(state.repoLocalPath, subtask.filePath);
     log(`[coder] Subtask ${i + 1}/${plan.subtasks.length}: ${subtask.filePath}`);
 
     if (subtask.action === "delete") {
+      try {
+        await fs.unlink(absPath);
+      } catch {
+        // file may not exist
+      }
       state.codeChanges.push({
         filePath: subtask.filePath,
         originalContent: null,
@@ -46,12 +61,7 @@ export async function runCoder(
       continue;
     }
 
-    const original = await getFileContent(
-      state.owner,
-      state.repo,
-      subtask.filePath,
-      state.defaultBranch,
-    );
+    const original = await readFile(absPath);
 
     const parts = [
       `## Task\n${state.request.taskDescription}`,
@@ -63,6 +73,9 @@ export async function runCoder(
 
     const raw = await chat(SYSTEM, parts.join("\n"));
     const newContent = stripFences(raw);
+
+    await fs.mkdir(path.dirname(absPath), { recursive: true });
+    await fs.writeFile(absPath, newContent);
 
     state.codeChanges.push({
       filePath: subtask.filePath,

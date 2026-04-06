@@ -1,88 +1,109 @@
+import fs from "fs/promises";
+import path from "path";
 import { chatJson } from "@/lib/llm";
-import { getFileContent } from "@/lib/github";
-import type { TaskState, TestResult, LogFn } from "@/lib/types";
+import { runShell } from "@/lib/git-local";
+import type { TaskState, LogFn } from "@/lib/types";
 
-const SYSTEM = `You are the Tester Agent in a multi-agent coding system.
-Since you run in a serverless environment, you cannot execute tests directly.
-Instead, you perform thorough static analysis of the code changes.
-
-Analyze the changes for:
-1. Syntax errors or obvious bugs
-2. Logic errors that would cause test failures
-3. Missing imports, undefined variables, type mismatches
-4. Breaking changes to existing APIs or interfaces
-5. Edge cases that are not handled
-
-If existing test files are provided, check whether the changes would break them.
-
-Output JSON:
+const DETECT_PROMPT = `You are analyzing a code repository to determine how to run its tests.
+Given config file contents, output JSON:
 {
-  "passed": true/false,
-  "analysis": "detailed analysis of code quality and correctness",
-  "issues": ["list of specific issues found, empty if passed"]
-}`;
+  "testCommand": "the shell command to run tests (e.g. 'pytest', 'npm test', 'go test ./...')",
+  "setupCommand": "install/setup command needed first, or null",
+  "explanation": "why you chose this"
+}
+If you cannot determine a test command, use: {"testCommand": null, "setupCommand": null, "explanation": "..."}`;
+
+const CONFIG_FILES = [
+  "package.json",
+  "pyproject.toml",
+  "setup.py",
+  "setup.cfg",
+  "requirements.txt",
+  "Cargo.toml",
+  "go.mod",
+  "Makefile",
+  "Gemfile",
+  "pom.xml",
+  "build.gradle",
+];
+
+async function readIfExists(filePath: string): Promise<string | null> {
+  try {
+    return await fs.readFile(filePath, "utf-8");
+  } catch {
+    return null;
+  }
+}
 
 export async function runTester(
   state: TaskState,
   log: LogFn,
 ): Promise<TaskState> {
   state.status = "testing";
-  log("[tester] Analyzing code changes...");
+  log("[tester] Detecting test framework...");
 
-  const changeDescriptions = state.codeChanges.map((c) => {
-    if (!c.newContent) return `### DELETE ${c.filePath}`;
-    const preview = c.newContent.slice(0, 3000);
-    const orig = c.originalContent
-      ? `Original (${c.originalContent.length} chars):\n${c.originalContent.slice(0, 1500)}\n\n`
-      : "";
-    return `### ${c.filePath}\n${orig}New content:\n${preview}`;
-  });
-
-  // Try to fetch existing test files for context
-  const testFileHints = state.codeChanges
-    .map((c) => {
-      const dir = c.filePath.split("/").slice(0, -1).join("/");
-      const base = c.filePath.split("/").pop()?.replace(/\.\w+$/, "");
-      return [
-        `${dir}/__tests__/${base}.test.ts`,
-        `${dir}/__tests__/${base}.test.js`,
-        `${dir}/${base}.test.ts`,
-        `${dir}/${base}.test.js`,
-        `tests/${base}.test.ts`,
-        `test/${base}.test.js`,
-      ];
-    })
-    .flat();
-
-  const testContents: string[] = [];
-  for (const path of testFileHints.slice(0, 6)) {
-    const content = await getFileContent(
-      state.owner,
-      state.repo,
-      path,
-      state.defaultBranch,
-    );
+  const indicators: string[] = [];
+  for (const name of CONFIG_FILES) {
+    const content = await readIfExists(path.join(state.repoLocalPath, name));
     if (content) {
-      testContents.push(`### Existing test: ${path}\n${content.slice(0, 2000)}`);
+      indicators.push(`--- ${name} ---\n${content.slice(0, 2000)}`);
     }
   }
 
-  const testSection = testContents.length
-    ? `\n\n## Existing tests\n${testContents.join("\n\n")}`
-    : "";
+  if (indicators.length === 0) {
+    log("[tester] No config files found — skipping tests");
+    state.testResult = { passed: true, output: "No tests found", failures: [] };
+    return state;
+  }
 
-  const userPrompt = `## Task\n${state.request.taskDescription}\n\n## Code changes\n${changeDescriptions.join("\n\n---\n\n")}${testSection}`;
+  const detected = await chatJson<{
+    testCommand: string | null;
+    setupCommand: string | null;
+    explanation: string;
+  }>(DETECT_PROMPT, indicators.join("\n\n"));
 
-  const result = await chatJson<TestResult>(SYSTEM, userPrompt);
+  if (!detected.testCommand) {
+    log("[tester] No test command detected — marking as passed");
+    state.testResult = { passed: true, output: "No tests detected", failures: [] };
+    return state;
+  }
+
+  if (detected.setupCommand) {
+    log(`[tester] Running setup: ${detected.setupCommand}`);
+    const setup = await runShell(state.repoLocalPath, detected.setupCommand);
+    if (setup.code !== 0) {
+      log(`[tester] Setup warning: ${setup.stderr.slice(0, 300)}`);
+    }
+  }
+
+  log(`[tester] Running: ${detected.testCommand}`);
+  const result = await runShell(state.repoLocalPath, detected.testCommand);
+  const output = (result.stdout + "\n" + result.stderr).trim();
+  const passed = result.code === 0;
+
+  const failures: string[] = [];
+  if (!passed) {
+    for (const line of output.split("\n")) {
+      const lower = line.toLowerCase();
+      if (
+        lower.includes("fail") ||
+        lower.includes("error") ||
+        lower.includes("assert")
+      ) {
+        const trimmed = line.trim();
+        if (trimmed && !failures.includes(trimmed)) failures.push(trimmed);
+      }
+    }
+  }
 
   state.testResult = {
-    passed: result.passed ?? true,
-    analysis: result.analysis ?? "",
-    issues: result.issues ?? [],
+    passed,
+    output: output.slice(-3000),
+    failures: failures.slice(0, 20),
   };
 
   log(
-    `[tester] ${state.testResult.passed ? "PASSED" : "FAILED"} — ${state.testResult.issues.length} issue(s)`,
+    `[tester] ${passed ? "PASSED" : "FAILED"} — ${failures.length} failure(s)`,
   );
   return state;
 }

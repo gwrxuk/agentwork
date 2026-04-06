@@ -1,5 +1,5 @@
 import { chatJson } from "@/lib/llm";
-import { getFileTree } from "@/lib/github";
+import { getFileTree } from "@/lib/git-local";
 import type { Plan, SubTask, TaskState, LogFn } from "@/lib/types";
 
 const SYSTEM = `You are the Planner Agent in a multi-agent coding system.
@@ -28,14 +28,14 @@ export async function runPlanner(
   log: LogFn,
 ): Promise<TaskState> {
   state.status = "planning";
-  log("[planner] Fetching repository file tree...");
+  log("[planner] Reading repository file tree...");
 
-  const tree = await getFileTree(state.owner, state.repo, state.defaultBranch);
+  const tree = await getFileTree(state.repoLocalPath);
   const treeStr = tree.join("\n");
 
   let feedback = "";
   if (state.testResult && !state.testResult.passed) {
-    feedback += `\n\n--- PREVIOUS TEST ISSUES ---\n${state.testResult.analysis}\nIssues: ${state.testResult.issues.join(", ")}`;
+    feedback += `\n\n--- PREVIOUS TEST FAILURES ---\n${state.testResult.output}\nFailures: ${state.testResult.failures.join(", ")}`;
   }
   if (state.reviewResult && !state.reviewResult.approved) {
     feedback += `\n\n--- PREVIOUS REVIEW FEEDBACK ---\n${state.reviewResult.feedback}\nIssues: ${state.reviewResult.issues.join(", ")}`;
@@ -57,6 +57,8 @@ export async function runPlanner(
   };
   state.plan = plan;
   state.branchName = plan.branchName;
-  log(`[planner] Plan created: ${plan.subtasks.length} subtask(s), branch=${plan.branchName}`);
+  log(
+    `[planner] Plan created: ${plan.subtasks.length} subtask(s), branch=${plan.branchName}`,
+  );
   return state;
 }
